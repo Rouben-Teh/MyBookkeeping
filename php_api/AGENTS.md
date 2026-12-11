@@ -1,25 +1,30 @@
 # Agent Handoff Notes
 
-This repository is a lightweight PHP backend for a bookkeeping app. It uses plain PHP scripts, SQLite, and no framework or Composer dependencies.
+This repository is a lightweight PHP backend for a bookkeeping app. It uses plain PHP scripts, a PDO database abstraction for SQLite and PostgreSQL (Supabase), and no framework or Composer dependencies.
 
 ## Project Shape
 
 - `api.php` is the main HTTP API entry point. Every endpoint is selected with `api.php?action=...`.
-- `db.php` opens `bookkeeping.sqlite` with PDO and exception mode.
-- `db_init.php` creates the SQLite tables if they do not exist.
+- `db.php` returns the configured PDO database adapter.
+- `database/` contains the connection abstraction, factory, and per-driver schemas.
+- `db_init.php` initializes the selected database using its schema file.
 - `llm_tools.php` contains the local LLM integration and tool execution logic.
 - `categories.php` returns the bookkeeping category list used in the LLM prompt.
 - `bookkeeping.sqlite` is the live local SQLite database in this folder.
 - `.htaccess` rewrites `/api` to `api.php` for Apache.
-- `migration.php`, `add_column.php`, and `delete_column.php` are one-off database migration helpers. Treat them carefully; do not run casually.
+- `sqlite_tools/` contains legacy SQLite-only migration helpers. Do not run them against Supabase.
 
 ## Running Locally
 
-Initialize the database:
+Initialize the selected database (SQLite by default):
 
 ```bash
 php db_init.php
 ```
+
+Set `DB_DRIVER=pgsql` and the `DB_PGSQL_*` connection values to use Supabase.
+The PostgreSQL connection uses the `mybookkeeping` schema as its search path.
+See `README.md` and `.env.example` for configuration details.
 
 Start the PHP built-in server from this directory:
 
@@ -41,7 +46,7 @@ Most endpoints require a token. Tokens can be provided as:
 
 ## Database Schema
 
-Current tables:
+Tables shared by the SQLite and PostgreSQL schemas:
 
 - `accounts`: user accounts with `email`, hashed `password`, and `created_at`.
 - `tokens`: login tokens with `user_id`, `token`, `device_type`, `expired_at`, `is_revoked`.
@@ -49,7 +54,9 @@ Current tables:
 - `plans`: recurring/installment plan rows with `name`, `type`, `amount`, installment fields, interval fields, `auto_add_to_ledger`, `paid_installments`, `synced`, and `deleted`.
 - `contacts`: contact form submissions.
 
-Timestamps used by the API are generally Unix milliseconds. `created_at` fields are SQLite localtime text.
+Transaction and plan `timestamp` values are Unix milliseconds. `created_at` fields
+are text values formatted as `YYYY-MM-DD HH:MM:SS` for compatibility with the
+existing API payloads.
 
 ## API Endpoints
 
@@ -127,7 +134,7 @@ Important LLM details:
 
 ## Known Cautions
 
-- `getAuth()` currently does not enforce `is_revoked` or `expired_at`; the checks are present but commented out. Logout sets `is_revoked = 1`, but revoked tokens may still authenticate unless this is fixed.
+- `getAuth()` rejects revoked and expired tokens. The PostgreSQL schema stores `is_revoked` as `SMALLINT`, so keep that type (or update the adapter and queries if changing it to `BOOLEAN`).
 - `api.php` contains mojibake comments, likely originally Chinese comments saved or displayed with the wrong encoding. Avoid touching them unless cleaning encoding intentionally.
 - The default SQLite expression `((strftime('%s','now') * 1000, 'unixepoch', 'localtime'))` looks suspicious because of SQLite comma-expression behavior. Most API paths pass explicit millisecond timestamps, so test before relying on defaults.
 - `sync-plan` accepts `user_id` from the body, defaulting to authenticated user. Consider whether clients should be allowed to override it.

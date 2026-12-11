@@ -36,10 +36,14 @@ function getAuth($db) {
     if (!$row) return null;
 
     // 可选：检查是否过期 / 已登出
-    if ($row['is_revoked']) return null;
+    if ((int)$row['is_revoked'] !== 0) return null;
     if ($row['expired_at'] && strtotime($row['expired_at']) < time()) return null;
 
     return $row;
+}
+
+function normalizeDatabaseFlag($value): int {
+    return filter_var($value, FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
 }
 
 // 注册接口
@@ -64,10 +68,12 @@ if ($action === 'register') {
     }
     
     $hashedPassword = password_hash($password, PASSWORD_DEFAULT);
-    $stmt = $db->prepare('INSERT INTO accounts (email, password) VALUES (:email, :password)');
-    $stmt->execute([':email' => $email, ':password' => $hashedPassword]);
-    
-    echo json_encode(['ok' => true, 'id' => $db->lastInsertId()]);
+    $accountId = $db->insertReturningId(
+        'INSERT INTO accounts (email, password) VALUES (:email, :password)',
+        [':email' => $email, ':password' => $hashedPassword]
+    );
+
+    echo json_encode(['ok' => true, 'id' => $accountId]);
     exit;
 }
 
@@ -98,32 +104,36 @@ if ($action === 'login') {
 
     $stmt = $db->prepare("
     INSERT INTO tokens (user_id, token, device_type, expired_at)
-    VALUES (:user_id, :token, :device_type, datetime('now','+7 day'))
+    VALUES (:user_id, :token, :device_type, :expired_at)
     ");
 
     $stmt->execute([
         ':user_id' => $user['id'],
         ':token' => $token,
-        ':device_type' => $device_type // 'WEB' or 'APP'
+        ':device_type' => $device_type,
+        ':expired_at' => date('Y-m-d H:i:s', time() + 7 * 86400)
     ]);
 
     // 如果同一个 user_id 同一种设备类型的登录 token 超过 3 个，则保留最新 3 个，其余标记为已撤销
     $revokeStmt = $db->prepare("UPDATE tokens
         SET is_revoked = 1
-        WHERE user_id = :user_id
-        AND device_type = :device_type
+        WHERE user_id = :user_id_outer
+        AND device_type = :device_type_outer
         AND id NOT IN (
-            SELECT id FROM (
-                SELECT id
-                FROM tokens
-                WHERE user_id = :user_id
-                AND device_type = :device_type
-                ORDER BY datetime(created_at) DESC
-                LIMIT 3
-            )
+            SELECT id
+            FROM tokens
+            WHERE user_id = :user_id
+            AND device_type = :device_type
+            ORDER BY created_at DESC
+            LIMIT 3
         )
     ");
-    $revokeStmt->execute([':user_id' => $user['id'], ':device_type' => $device_type]);
+    $revokeStmt->execute([
+        ':user_id_outer' => $user['id'],
+        ':device_type_outer' => $device_type,
+        ':user_id' => $user['id'],
+        ':device_type' => $device_type
+    ]);
     
     echo json_encode(['id' => $user['id'], 'token' => $token]);
     exit;
@@ -171,7 +181,7 @@ if ($action === 'validation') {
         exit;
     }
 
-    if ($row['is_revoked']) {
+    if ((int)$row['is_revoked'] !== 0) {
         echo json_encode([
             'ok' => false,
             'reason' => 'revoked'
@@ -192,12 +202,13 @@ if ($action === 'validation') {
         $new_token = bin2hex(random_bytes(32));
         $insert = $db->prepare("
             INSERT INTO tokens (user_id, token, device_type, expired_at)
-            VALUES (:user_id, :token, :device_type, datetime('now','+7 day'))
+            VALUES (:user_id, :token, :device_type, :expired_at)
         ");
         $insert->execute([
             ':user_id' => $row['user_id'],
             ':token' => $new_token,
-            ':device_type' => $row['device_type']
+            ':device_type' => $row['device_type'],
+            ':expired_at' => date('Y-m-d H:i:s', time() + 7 * 86400)
         ]);
 
         echo json_encode([
@@ -266,8 +277,8 @@ if ($action === 'add') {
     $amount = isset($body['amount']) ? (float)$body['amount'] : 0.0;
     $note = $body['note'] ?? '';
     $timestamp = $body['timestamp'] ??  round(microtime(true) * 1000);
-    $synced = $body['synced'] ??  0;
-    $deleted = $body['deleted'] ??  0;
+    $synced = normalizeDatabaseFlag($body['synced'] ?? 0);
+    $deleted = normalizeDatabaseFlag($body['deleted'] ?? 0);
     
     if (!$id) {
         http_response_code(400);
@@ -328,7 +339,7 @@ if ($action === 'soft-delete') {
 
     $body = json_decode(file_get_contents('php://input'), true);
     $id = $body['id'] ?? '';
-    $synced = $body['synced'] ??  0;
+    $synced = normalizeDatabaseFlag($body['synced'] ?? 0);
     if (!$id) {
         http_response_code(400);
         echo json_encode(['error' => 'missing id']);
@@ -369,8 +380,8 @@ if ($action === 'sync-transaction') {
     $amount = isset($body['amount']) ? (float)$body['amount'] : 0.0;
     $note = $body['note'] ?? '';
     $timestamp = $body['timestamp'] ??  round(microtime(true) * 1000);
-    $synced = $body['synced'] ??  0;
-    $deleted = $body['deleted'] ?? 0;
+    $synced = normalizeDatabaseFlag($body['synced'] ?? 0);
+    $deleted = normalizeDatabaseFlag($body['deleted'] ?? 0);
     
     if (!$id) {
         http_response_code(400);
@@ -445,10 +456,10 @@ if ($action === 'sync-plan') {
     $interval_format = $body['interval_format'] ?? 0;
     $intervals = $body['intervals'] ?? 0;
     $timestamp = $body['timestamp'] ??  round(microtime(true) * 1000);
-    $auto_add_to_ledger = $body['auto_add_to_ledger'] ?? 0;
+    $auto_add_to_ledger = normalizeDatabaseFlag($body['auto_add_to_ledger'] ?? 0);
     $paid_installments = $body['paid_installments'] ?? 0;
-    $created_at = $body['created_at'] ?? round(microtime(true) * 1000);
-    $deleted = $body['deleted'] ?? false;
+    $created_at = $body['created_at'] ?? date('Y-m-d H:i:s');
+    $deleted = normalizeDatabaseFlag($body['deleted'] ?? false);
 
     if (!$id) {
         http_response_code(400);
@@ -472,7 +483,7 @@ if ($action === 'sync-plan') {
         created_at =  excluded.created_at,
         synced = 1,
         deleted = excluded.deleted');
-    $stmt->execute([':id' => $id, ':user_id' => $user_id, ':type' => $body['type'], ':name' => $name, ':amount' => $amount, ':installments' => $installments, ':fix_payment' => $fix_payment, ':interval_format' => $interval_format, ':intervals' => $intervals, ':timestamp' => $timestamp, ':auto_add_to_ledger' => $auto_add_to_ledger, ':paid_installments' => $paid_installments, ':created_at' => $created_at, ':deleted' => $deleted]);
+    $stmt->execute([':id' => $id, ':user_id' => $user_id, ':type' => $type, ':name' => $name, ':amount' => $amount, ':installments' => $installments, ':fix_payment' => $fix_payment, ':interval_format' => $interval_format, ':intervals' => $intervals, ':timestamp' => $timestamp, ':auto_add_to_ledger' => $auto_add_to_ledger, ':paid_installments' => $paid_installments, ':created_at' => $created_at, ':deleted' => $deleted]);
     
     echo json_encode(['ok' => true]);
     exit;
@@ -486,7 +497,7 @@ if($action === 'streak') {
         exit;
     }
 
-    $stmt = $db->prepare('SELECT DISTINCT DATE(created_at) as day FROM transactions WHERE user_id = :user_id AND deleted != 1 ORDER BY day DESC');
+    $stmt = $db->prepare('SELECT DISTINCT ' . $db->dateExpression('created_at') . ' as day FROM transactions WHERE user_id = :user_id AND deleted != 1 ORDER BY day DESC');
     $stmt->execute([':user_id' => $auth['user_id']]);
     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -568,7 +579,7 @@ if($action === 'settings') {
 
     $body = json_decode(file_get_contents('php://input'), true);
     $metadata = $body['metadata'] ?? '';
-    $synced = $body['synced'] ?? 0;
+    $synced = normalizeDatabaseFlag($body['synced'] ?? 0);
 
     $stmt = $db->prepare('INSERT INTO settings (user_id, metadata, synced) VALUES (:user_id, :metadata, :synced)
     ON CONFLICT(user_id) DO UPDATE SET metadata = excluded.metadata, synced = excluded.synced');
